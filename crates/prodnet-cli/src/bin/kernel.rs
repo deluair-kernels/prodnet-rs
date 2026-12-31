@@ -7,6 +7,9 @@ use std::{
 fn main() {
     let mut bytes = Vec::new();
     io::stdin().read_to_end(&mut bytes).unwrap();
+    if std::env::args().nth(1).as_deref() == Some("sam") {
+        return stress(&bytes);
+    }
     let mut words = bytes
         .as_chunks::<4>()
         .0
@@ -43,5 +46,39 @@ fn main() {
     let mut out = io::BufWriter::new(io::stdout().lock());
     for v in x {
         out.write_all(&v.to_le_bytes()).unwrap()
+    }
+}
+
+fn stress(bytes: &[u8]) {
+    use prodnet_core::sam::{Sam, Scenario};
+    let mut words = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b) as usize);
+    let [n, count, tiers, workers] = std::array::from_fn(|_| words.next().unwrap());
+    let cases: Vec<Vec<usize>> = (0..count)
+        .map(|_| words.by_ref().take(3).collect())
+        .collect();
+    assert!(words.next().is_none() && cases.last().unwrap().len() == 3);
+    let scenario = Scenario {
+        essential: vec!["AGR".into(), "ENE".into()],
+        ..Default::default()
+    };
+    let sam = Sam::load(std::path::Path::new("data"), &scenario).unwrap();
+    assert_eq!(sam.gross.len(), n);
+    let firms = sam.firms().unwrap();
+    let mut losses = vec![0.; n * count];
+    for _ in 0..10 {
+        let start = Instant::now();
+        firms
+            .tier_losses(&cases, tiers, workers, &mut losses)
+            .unwrap();
+        black_box(&losses);
+        eprintln!("{}", start.elapsed().as_nanos());
+    }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for v in losses {
+        out.write_all(&v.to_le_bytes()).unwrap();
     }
 }

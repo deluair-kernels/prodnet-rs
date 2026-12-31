@@ -1,3 +1,4 @@
+mod sam;
 use prodnet_core::{
     Control, Network,
     firms::{Firms, Sale},
@@ -53,7 +54,10 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args
         .next()
-        .ok_or("expected domar, upstream, downstream, esri or ge")?;
+        .ok_or("expected domar, upstream, downstream, esri, sam or ge")?;
+    if mode == "sam" {
+        return sam::run(args);
+    }
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let mut s = Tokens(input.split_whitespace());

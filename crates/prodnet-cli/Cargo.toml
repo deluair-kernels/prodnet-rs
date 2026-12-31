@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 prodnet-core = { path = "../prodnet-core" }
+serde_json = "1"

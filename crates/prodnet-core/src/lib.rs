@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod firms;
 pub mod ge;
+pub mod sam;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
@@ -64,13 +65,29 @@ impl Network {
         })
     }
     pub fn transpose(&self) -> Self {
-        let mut edges = Vec::with_capacity(self.columns.len());
+        let mut offsets = vec![0; self.offsets.len()];
+        for &j in &self.columns {
+            offsets[j as usize + 1] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut cursor = offsets.clone();
+        let mut columns = vec![0; self.columns.len()];
+        let mut weights = vec![0.; self.weights.len()];
         for (i, p) in self.offsets.windows(2).enumerate() {
             for k in p[0]..p[1] {
-                edges.push((self.columns[k] as usize, i, self.weights[k]))
+                let pos = &mut cursor[self.columns[k] as usize];
+                columns[*pos] = i as u32;
+                weights[*pos] = self.weights[k];
+                *pos += 1;
             }
         }
-        Self::new(self.offsets.len() - 1, &edges).unwrap()
+        Self {
+            offsets,
+            columns,
+            weights,
+        }
     }
     /// One allocation-free step, out = base + alpha A x.
     pub fn step(&self, base: &[f64], alpha: f64, x: &[f64], out: &mut [f64]) {
@@ -104,6 +121,7 @@ impl Network {
         {
             return Err("invalid forcing");
         }
+        let threshold = c.tolerance * base.iter().fold(0_f64, |m, v| m.max(v.abs()));
         let mut x = base.to_vec();
         let mut y = x.clone();
         for _ in 0..c.iterations {
@@ -111,7 +129,7 @@ impl Network {
             if y.iter().any(|v| !v.is_finite()) {
                 return Err("divergent series");
             }
-            if x.iter().zip(&y).all(|(a, b)| (a - b).abs() <= c.tolerance) {
+            if x.iter().zip(&y).all(|(a, b)| (a - b).abs() <= threshold) {
                 return Ok(y);
             }
             std::mem::swap(&mut x, &mut y);

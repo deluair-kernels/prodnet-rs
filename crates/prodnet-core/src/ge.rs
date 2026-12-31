@@ -1,5 +1,7 @@
 //! Dual nested CES with country budgets, factor clearing and local rebates.
 use crate::{Control, Result};
+use nalgebra::{DMatrix, DVector};
+use serde::Serialize;
 
 #[derive(Clone)]
 pub enum Basket {
@@ -29,7 +31,7 @@ pub struct Economy {
     /// (owner country, physical endowment). Factor zero is the numeraire.
     pub factors: Vec<(usize, f64)>,
 }
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct Equilibrium {
     pub wages: Vec<f64>,
     pub prices: Vec<f64>,
@@ -38,6 +40,9 @@ pub struct Equilibrium {
     pub cpi: Vec<f64>,
     pub real_income: Vec<f64>,
     pub residual: f64,
+    pub wage_updates: usize,
+    pub last_jacobian_rank: Option<usize>,
+    pub factor_log_excess: Vec<f64>,
 }
 struct Flow {
     sales: Vec<f64>,
@@ -204,12 +209,18 @@ fn gap(a: &[f64], b: &[f64], allow_shutdown: bool) -> f64 {
         } else if !x.is_finite() || !y.is_finite() {
             f64::INFINITY
         } else {
-            m.max((x - y).abs() / (1. + x.abs()))
+            if allow_shutdown {
+                m.max((x - y).abs())
+            } else if x == y {
+                m
+            } else {
+                m.max((x - y).abs() / x.abs().max(y.abs()))
+            }
         }
     })
 }
 impl Economy {
-    fn at(&self, w: &[f64], size: usize, c: Control) -> Result<(Equilibrium, Vec<f64>)> {
+    fn at(&self, w: &[f64], size: usize, transfers: &[f64], c: Control) -> Result<Equilibrium> {
         let mut tape = vec![Node::default(); size];
         let mut p = vec![0.; self.firms.len()];
         let mut q = p.clone();
@@ -240,12 +251,15 @@ impl Economy {
             }
         }
         let wages: Vec<_> = w.iter().map(|x| x.exp()).collect();
+        let mut endowed = transfers.to_vec();
+        for (i, &(owner, supply)) in self.factors.iter().enumerate() {
+            endowed[owner] += wages[i] * supply;
+        }
+        a.income.copy_from_slice(&endowed);
         let mut converged = false;
         for _ in 0..c.iterations {
             b.clear();
-            for (i, &(owner, supply)) in self.factors.iter().enumerate() {
-                b.income[owner] += wages[i] * supply
-            }
+            b.income.copy_from_slice(&endowed);
             let mut k = 0;
             for (i, firm) in self.firms.iter().enumerate() {
                 let cost = a.sales[i] / firm.markup;
@@ -257,7 +271,9 @@ impl Economy {
                 h.spend(a.income[i], i, &mut b, &tape, k);
                 k = tape[k].end;
             }
-            let err = gap(&a.sales, &b.sales, false).max(gap(&a.income, &b.income, false));
+            let err = gap(&a.sales, &b.sales, false)
+                .max(gap(&a.income, &b.income, false))
+                .max(gap(&a.rents, &b.rents, false));
             std::mem::swap(&mut a, &mut b);
             if err <= c.tolerance {
                 residual = residual.max(err);
@@ -279,7 +295,8 @@ impl Economy {
         }
         let real_income: Vec<_> = a.income.iter().zip(&cpi).map(|(x, y)| x / y).collect();
         let prices: Vec<_> = p.iter().map(|v| v.exp()).collect();
-        if real_income.iter().any(|&x| !positive(x))
+        if a.sales.iter().any(|&v| v < 0.)
+            || real_income.iter().any(|&x| !positive(x))
             || prices
                 .iter()
                 .enumerate()
@@ -287,21 +304,32 @@ impl Economy {
         {
             return Err("invalid real income or price");
         }
-        Ok((
-            Equilibrium {
-                prices,
-                wages,
-                revenue: a.sales,
-                income: a.income,
-                cpi,
-                real_income,
-                residual,
-            },
-            excess,
-        ))
+        Ok(Equilibrium {
+            prices,
+            wages,
+            revenue: a.sales,
+            income: a.income,
+            cpi,
+            real_income,
+            residual,
+            wage_updates: 0,
+            last_jacobian_rank: None,
+            factor_log_excess: excess,
+        })
     }
     pub fn solve(&self, c: Control) -> Result<Equilibrium> {
+        self.solve_with_transfers(c, &vec![0.; self.demand.len()])
+    }
+    /// Fixed net receipts in numeraire units. They must sum to zero globally.
+    pub fn solve_with_transfers(&self, c: Control, transfers: &[f64]) -> Result<Equilibrium> {
         c.check()?;
+        let scale = transfers.iter().map(|x| x.abs()).sum::<f64>();
+        if transfers.len() != self.demand.len()
+            || !scale.is_finite()
+            || transfers.iter().sum::<f64>().abs() > 1e-12 * scale
+        {
+            return Err("invalid or unbalanced transfers");
+        }
         let valid = |i: usize| i < self.demand.len();
         if self.factors.is_empty() || self.factors.iter().any(|&(i, s)| !valid(i) || !positive(s)) {
             return Err("invalid endowment");
@@ -322,56 +350,60 @@ impl Economy {
             tolerance: c.tolerance * 0.01,
             ..c
         };
-        let mut state = self.at(&w, size, inner)?;
-        for _ in 0..c.iterations {
-            if state.0.residual <= c.tolerance {
-                return Ok(state.0);
+        let mut state = self.at(&w, size, transfers, inner)?;
+        let mut jac = DMatrix::zeros(n + 1, n);
+        let mut trial = w.clone();
+        for update in 0..=c.iterations {
+            if state.residual <= c.tolerance {
+                return Ok(state);
+            }
+            if update == c.iterations {
+                break;
             }
             if n == 0 {
                 return Err("numeraire market did not clear");
             }
-            let mut jac = vec![vec![0.; n + 1]; n];
+            // Retain the numeraire equation. Disconnected markets can leave
+            // relative wages unidentified even after one normalization.
             for j in 0..n {
-                let mut trial = w.clone();
-                trial[j + 1] += 1e-5;
-                let (_, r) = self.at(&trial, size, inner)?;
-                for i in 0..n {
-                    jac[i][j] = (r[i + 1] - state.1[i + 1]) / 1e-5;
-                    jac[i][n] = -state.1[i + 1]
+                trial.copy_from_slice(&w);
+                // Centering avoids spurious rank from first-order truncation.
+                let h = 1e-5;
+                trial[j + 1] = w[j + 1] + h;
+                let plus = self.at(&trial, size, transfers, inner)?;
+                trial[j + 1] = w[j + 1] - h;
+                let minus = self.at(&trial, size, transfers, inner)?;
+                for i in 0..=n {
+                    jac[(i, j)] =
+                        (plus.factor_log_excess[i] - minus.factor_log_excess[i]) / (2. * h);
                 }
             }
-            for j in 0..n {
-                let pivot = (j..n)
-                    .max_by(|&i, &k| jac[i][j].abs().total_cmp(&jac[k][j].abs()))
-                    .unwrap();
-                jac.swap(j, pivot);
-                let d = jac[j][j];
-                if d.abs() < 1e-14 {
-                    return Err("singular factor markets");
-                }
-                for x in &mut jac[j][j..] {
-                    *x /= d
-                }
-                let (left, right) = jac.split_at_mut(j);
-                let (pivot, rest) = right.split_first_mut().unwrap();
-                for row in left.iter_mut().chain(rest) {
-                    let m = row[j];
-                    for (v, p) in row[j..].iter_mut().zip(&pivot[j..]) {
-                        *v -= m * p
-                    }
-                }
+            let svd = jac
+                .clone()
+                .try_svd(true, true, f64::EPSILON, 1000)
+                .ok_or("factor SVD failed")?;
+            let cutoff = svd.singular_values.max() * 1e-8;
+            let rank = svd.rank(cutoff);
+            if rank == 0 {
+                return Err("singular factor markets");
             }
+            let delta = svd.solve(
+                &DVector::from_column_slice(&state.factor_log_excess),
+                cutoff,
+            )?;
             let mut step = 1.;
             loop {
-                let mut trial = w.clone();
+                trial.copy_from_slice(&w);
                 for i in 0..n {
-                    trial[i + 1] += step * jac[i][n]
+                    trial[i + 1] -= step * delta[i]
                 }
-                if let Ok(candidate) = self.at(&trial, size, inner)
-                    && candidate.0.residual < state.0.residual
+                if let Ok(candidate) = self.at(&trial, size, transfers, inner)
+                    && candidate.residual < state.residual
                 {
-                    w = trial;
+                    w.copy_from_slice(&trial);
                     state = candidate;
+                    state.wage_updates = update + 1;
+                    state.last_jacobian_rank = Some(rank);
                     break;
                 }
                 step *= 0.5;
@@ -384,7 +416,22 @@ impl Economy {
     }
     /// First and second directional derivatives of log country real incomes.
     pub fn hulten(&self, direction: &[f64], h: f64, c: Control) -> Result<Vec<(f64, f64)>> {
-        if direction.len() != self.firms.len() || !positive(h) || !positive(h * h) {
+        self.hulten_with_transfers(direction, h, c, &vec![0.; self.demand.len()])
+    }
+    pub fn hulten_with_transfers(
+        &self,
+        direction: &[f64],
+        h: f64,
+        c: Control,
+        transfers: &[f64],
+    ) -> Result<Vec<(f64, f64)>> {
+        if direction
+            .iter()
+            .any(|d| !d.is_finite() || (*d != 0. && (h * d).exp() == 1.))
+            || direction.len() != self.firms.len()
+            || !positive(h)
+            || !positive(h * h)
+        {
             return Err("invalid perturbation");
         }
         let sample = |s: f64| -> Result<Vec<f64>> {
@@ -392,7 +439,11 @@ impl Economy {
             for (f, d) in e.firms.iter_mut().zip(direction) {
                 f.productivity *= (s * h * d).exp()
             }
-            Ok(e.solve(c)?.real_income.iter().map(|x| x.ln()).collect())
+            Ok(e.solve_with_transfers(c, transfers)?
+                .real_income
+                .iter()
+                .map(|x| x.ln())
+                .collect())
         };
         let [a, b, z, d, e] = [
             sample(-2.)?,
@@ -401,13 +452,17 @@ impl Economy {
             sample(1.)?,
             sample(2.)?,
         ];
-        Ok((0..z.len())
+        (0..z.len())
             .map(|i| {
-                (
-                    (a[i] - 8. * b[i] + 8. * d[i] - e[i]) / (12. * h),
-                    (-a[i] + 16. * b[i] - 30. * z[i] + 16. * d[i] - e[i]) / (12. * h * h),
-                )
+                let slope = ((a[i] - e[i]) + 8. * (d[i] - b[i])) / (12. * h);
+                let curvature = (16. * ((b[i] - z[i]) + (d[i] - z[i]))
+                    - ((a[i] - z[i]) + (e[i] - z[i])))
+                    / (12. * h * h);
+                if !slope.is_finite() || !curvature.is_finite() {
+                    return Err("derivative overflow");
+                }
+                Ok((slope, curvature))
             })
-            .collect())
+            .collect()
     }
 }

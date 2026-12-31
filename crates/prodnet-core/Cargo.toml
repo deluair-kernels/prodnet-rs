@@ -4,3 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+csv = "1.4"
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
