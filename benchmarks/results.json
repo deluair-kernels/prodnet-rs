@@ -1,0 +1,80 @@
+{
+  "dataset": "https://snap.stanford.edu/data/web-NotreDame.txt.gz",
+  "archive_sha256": "d4f4916db2b45060d4dde21fca2d6d757f245f4397528f72230eff3bb57e499e",
+  "nodes": 325729,
+  "edges": 1497134,
+  "kernel": "16 Bonacich steps, alpha=0.85, row-normalized, degree forcing",
+  "host": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "arch": "arm64",
+  "cpu": "Apple M5 Max",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "clang_flags": "-std=c11 -O3 -ffp-contract=off",
+  "python": "3.13.18",
+  "numpy": "2.6.0",
+  "scipy": "1.18.1",
+  "warmups": 1,
+  "samples_ns": {
+    "rust": [
+      18380208,
+      17137250,
+      16872500,
+      16854375,
+      16823208,
+      16850458,
+      16878500,
+      16870042,
+      17341708
+    ],
+    "clang": [
+      19139000,
+      18586000,
+      18875000,
+      18634000,
+      18348000,
+      18428000,
+      18792000,
+      18912000,
+      19068000
+    ],
+    "scipy": [
+      18300541,
+      17744375,
+      19571833,
+      18407625,
+      19277959,
+      18729167,
+      18558458,
+      20755166,
+      19201834
+    ],
+    "python": [
+      776438416,
+      790490125,
+      743647208,
+      746191291,
+      733548500,
+      743605084,
+      705532625,
+      710581542,
+      699073791
+    ]
+  },
+  "median_ns": {
+    "rust": 16872500,
+    "clang": 18792000,
+    "scipy": 18729167,
+    "python": 743605084
+  },
+  "speedup_vs": {
+    "clang": 1.1137650022225516,
+    "scipy": 1.110041013483479,
+    "python": 44.07201564676248
+  },
+  "checksum_sha256_f64le": {
+    "rust": "82d4955bbf4da87914c05ece95581360fbff73bf928bf7675a2dd3b4b1b3c438",
+    "clang": "82d4955bbf4da87914c05ece95581360fbff73bf928bf7675a2dd3b4b1b3c438",
+    "scipy": "82d4955bbf4da87914c05ece95581360fbff73bf928bf7675a2dd3b4b1b3c438",
+    "python": "82d4955bbf4da87914c05ece95581360fbff73bf928bf7675a2dd3b4b1b3c438"
+  }
+}
